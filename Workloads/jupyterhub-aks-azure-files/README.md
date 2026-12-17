@@ -230,6 +230,18 @@ Modeled using live Azure Retail Prices (`westus2`, Linux PAYG, 730 hrs/mo: Azure
 
 ---
 
+## Production Tips and Common Pitfalls
+
+These five guardrails address the most frequent issues reported by Kubernetes JupyterHub operators:
+
+1. **Keep `hub.db` off shared NFS:** JupyterHub's own hub pod uses SQLite (`hub.db`) by default. Keep `hub.db` on AKS's default Managed Disk StorageClass (`managed-csi`) or use an external Azure Database for PostgreSQL (`hub.db.type: postgres`). Don't set an Azure Files `StorageClass` as the cluster default for `hub.db`, because SQLite locking on network storage can prevent the hub pod from starting.
+2. **Monitor shared-PVC capacity and plan for quotas:** All users mounting `subPath: "home/{username}"` share the single PVC's total capacity (NFS `subPath` doesn't enforce per-directory hard quotas). Configure Azure Monitor capacity alerts, rely on `allowVolumeExpansion: true` for online share growth, and consider the [AKS Terraform SMB per-user PVC guide](https://learn.microsoft.com/en-us/azure/aks/deploy-jupyterhub-aks-terraform) if hard per-user byte quotas are mandatory.
+3. **Mount `/home/shared` read-only for students or analysts:** To prevent users from accidentally deleting shared course materials or datasets, add `readOnly: true` to the `1-jupyterhub-shared` entry under `singleuser.storage.extraVolumeMounts` (or use `singleuser.profileList` so instructors get `readOnly: false` while students get `readOnly: true`).
+4. **Don't mix SMB mount options onto an NFS `StorageClass`:** Options such as `dir_mode`, `file_mode`, `mfsymlinks`, and `nobrl` apply only to SMB (`cifs`) shares and break NFS 4.1 mounts. Use only NFS mount options (`nconnect=4`, `noatime`, `actimeo=30`) and leave `rootSquash` at its default (`NoRootSquash`) so `uid: 1000` and `fsGid: 100` initialize user directories cleanly with zero `initContainers`.
+5. **Bake Python and Conda environments into your container image:** Installing large `conda` or `pip` environments directly into `/home/jovyan` creates tens of thousands of tiny metadata calls over NFS. Keep `PIP_CACHE_DIR` on `/tmp` (already set in `install/02-z2jh-values-azurefiles.yaml`) and pre-install common data science packages in your singleuser Docker image.
+
+---
+
 ## Removing Resources
 
 To clean up all Kubernetes resources created in this tutorial:
