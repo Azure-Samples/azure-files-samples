@@ -12,6 +12,47 @@ Using **one shared Azure Files SSD Provisioned v2 (NFS 4.1) PVC** solves all thr
 
 ---
 
+## What Is Zero to JupyterHub on Kubernetes?
+
+**JupyterHub** is an open-source platform that lets teams, classrooms, and AI labs give each person their own private JupyterLab notebook environment from one shared web URL.
+
+**Zero to JupyterHub on Kubernetes (z2jh)** is the official Helm chart and Kubernetes integration that runs JupyterHub natively on a Kubernetes cluster such as AKS. Instead of keeping permanent VMs running for every user, `z2jh` uses **KubeSpawner** to spin up a dedicated Kubernetes pod on demand when a user signs in, attaches their persistent home directory, and stops the pod when they go idle so compute resources return to the cluster.
+
+```mermaid
+sequenceDiagram
+    actor User as User (Browser)
+    participant Proxy as JupyterHub Proxy
+    participant Hub as Hub + KubeSpawner
+    participant Pod as Single-User Pod (AKS Node)
+    participant AF as Azure Files SSD v2 (NFS 4.1)
+
+    User->>Proxy: 1. Sign in at JupyterHub URL
+    Proxy->>Hub: 2. Authenticate user (for example, alice)
+    Hub->>Pod: 3. Schedule dedicated JupyterLab pod on any AKS node
+    Pod->>AF: 4. Mount subPath home/alice at /home/jovyan + shared at /home/shared
+    User->>Pod: 5. Run notebooks & save work (runtime/SQLite stays on local /tmp)
+    Note over Pod,AF: Pod stops when idle; next login mounts home/alice on any node in ~4 s
+```
+
+- **Proxy:** Single entry point that routes browser traffic to either the Hub login page or each user's running notebook pod.
+- **Hub + KubeSpawner:** Handles login, tracks active sessions, and asks Kubernetes to create or stop individual single-user pods.
+- **Single-user pods:** Ephemeral containers running JupyterLab (one pod per active user). Because pods are ephemeral and can move to different AKS nodes between logins, persistent storage (Azure Files) is what preserves every user's notebooks and datasets.
+
+---
+
+## Choosing Between NFS 4.1 (This Guide) and SMB with Workload ID
+
+Microsoft also publishes an AKS Terraform guide using Azure Files SMB: [Deploy JupyterHub on Azure Kubernetes Service with Terraform](https://learn.microsoft.com/en-us/azure/aks/deploy-jupyterhub-aks-terraform). Both approaches eliminate per-VM Azure Managed Disk caps, and each fits a different set of priorities:
+
+| Priority | This Guide: Azure Files SSD v2 (NFS 4.1, 1 Pooled PVC) | [AKS Terraform Guide](https://learn.microsoft.com/en-us/azure/aks/deploy-jupyterhub-aks-terraform): Azure Files SMB + Workload ID |
+| --- | --- | --- |
+| **Linux POSIX permissions** | **Native POSIX permissions** out of the box (no `JUPYTER_ALLOW_INSECURE_WRITES=1` workaround needed). | SMB lacks full Linux POSIX permissions and sets `JUPYTER_ALLOW_INSECURE_WRITES=1`. |
+| **AKS CSI setup** | Uses the **built-in AKS Azure Files CSI driver** with zero custom driver installation. | Disables the managed CSI driver to install CSI `v1.35.2` for Workload ID token auth (`sec=krb5`). |
+| **Share topology & quota** | **1 shared SSD v2 volume** (`subPath: "home/{username}"` + `/home/shared`) with independent IOPS/bandwidth scaling. | **1 dynamic SMB share per user** (`10 GiB` default per user) plus a separate shared file share. |
+| **Best fit** | Teams wanting native Linux POSIX behavior, SSD low latency, 1-share operational simplicity, and lower pooled storage cost. | Teams requiring per-user SMB share quotas, zone-redundant Standard SMB (`Standard_ZRS`), Entra Kerberos auth, and a Terraform + GitHub OAuth starter. |
+
+---
+
 ## Architecture: One Shared Volume, Per-User Isolation, Local Runtime Scratch
 
 ```mermaid
