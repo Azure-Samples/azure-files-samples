@@ -31,7 +31,7 @@ sequenceDiagram
     Hub->>Pod: 3. Schedule dedicated JupyterLab pod on any AKS node
     Pod->>AF: 4. Mount subPath home/alice at /home/jovyan + shared at /home/shared
     User->>Pod: 5. Run notebooks & save work (runtime/SQLite stays on local /tmp)
-    Note over Pod,AF: Pod stops when idle; next login mounts home/alice on any node in ~4 s
+    Note over Pod,AF: Pod stops when idle, and next login mounts home/alice on any node in about 4 s
 ```
 
 - **Proxy:** Single entry point that routes browser traffic to either the Hub login page or each user's running notebook pod.
