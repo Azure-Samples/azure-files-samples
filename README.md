@@ -12,5 +12,7 @@ This repository contains supporting code (PowerShell modules/scripts, ARM templa
 
 - A [change feed incremental copy sample](./ChangeFeedIncrementalCopy/README.md) that uses Azure Files change feed (preview) to copy only changed files between two file shares, and compares it with a full namespace scan.
 
+- A [multiuser JupyterHub on AKS sample](./Workloads/jupyterhub-aks-azure-files/README.md) showing how to back Zero to JupyterHub with a single Azure Files SSD Provisioned v2 (NFS 4.1) ReadWriteMany volume using per-user `subPath` isolation and shared `/home/shared` datasets.
+
 ### How to contribute
 We welcome issue submission and direct contributions. Please feel free to create pull requests or issues as needed.

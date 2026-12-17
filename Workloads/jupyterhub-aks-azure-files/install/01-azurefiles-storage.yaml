@@ -1,0 +1,32 @@
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: azurefiles-jupyterhub-nfs-v2
+provisioner: file.csi.azure.com
+reclaimPolicy: Retain
+volumeBindingMode: Immediate
+allowVolumeExpansion: true
+parameters:
+  protocol: nfs
+  skuName: PremiumV2_LRS
+  provisionedIops: "10000"
+  provisionedBandwidth: "250"
+mountOptions:
+  - nconnect=4
+  - noatime
+  - actimeo=30
+---
+# Single shared RWX PVC backing both per-user homes (via subPath: home/{username})
+# and collaborative team workspace (/home/shared) — eliminates per-VM Managed Disk caps.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: jupyterhub-azurefiles-shared
+  namespace: jhub
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: azurefiles-jupyterhub-nfs-v2
+  resources:
+    requests:
+      storage: 100Gi
