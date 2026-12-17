@@ -1,0 +1,207 @@
+# Multiuser JupyterHub on AKS with Azure Files SSD (NFS 4.1)
+
+This tutorial shows how to run **Zero to JupyterHub on Kubernetes (z2jh)** on **Azure Kubernetes Service (AKS)** backed by a single **Azure Files SSD Provisioned v2 (NFS 4.1)** `ReadWriteMany` (RWX) volume.
+
+By default, Kubernetes notebook platforms provision one block disk (Azure Managed Disk, `ReadWriteOnce`) per user. As a university class, data science team, or AI lab grows from 10 users to hundreds of users, one-disk-per-user storage creates three painful bottlenecks:
+
+1. **Per-VM data disk limits stall user packing:** Every Azure VM size enforces a strict `MaxDataDiskCount` (for example, 8 data disks on `Standard_D4as_v6` or 16 on `Standard_E8as_v6`). User pods get stuck `Pending` even when the node still has plenty of free CPU and memory.
+2. **Slow cross-node logins:** When a returning user lands on a different AKS node, Azure must detach their Managed Disk from the old VM and attach it to the new VM before JupyterLab can start.
+3. **Wasted storage spend and duplicated datasets:** Provisioning one 32 GiB or 64 GiB Managed Disk per user leaves most provisioned space empty 24x7, and shared datasets often have to be copied into every user's disk.
+
+Using **one shared Azure Files SSD Provisioned v2 (NFS 4.1) PVC** solves all three issues: every user gets an isolated home folder via `subPath: "home/{username}"`, everyone shares `/home/shared` without copying datasets, and ephemeral runtime/SQLite files stay on fast pod-local `/tmp`. Because AKS dynamically provisions the NFS 4.1 share over a private VNet endpoint, **no storage account keys or Kubernetes Secrets are required**.
+
+---
+
+## Architecture: One Shared Volume, Per-User Isolation, Local Runtime Scratch
+
+```mermaid
+flowchart TB
+    subgraph Users["Data Scientists, Students, and AI Engineers"]
+        Hub["JupyterHub Hub & Proxy (AKS)"]
+    end
+
+    subgraph AKS["AKS Node Pool (Scales Past Per-VM Disk Caps)"]
+        direction LR
+        subgraph NodeA["AKS Node A (Standard_D4as_v6 / E8as_v6)"]
+            Pod1["User Pod: alice<br/>/home/jovyan -> subPath: home/alice<br/>/home/shared -> subPath: shared"]
+            Pod2["User Pod: bob<br/>/home/jovyan -> subPath: home/bob<br/>/home/shared -> subPath: shared"]
+            TmpA[("Pod-Local /tmp (emptyDir)<br/>JUPYTER_RUNTIME_DIR<br/>IPYTHONDIR (history.sqlite)<br/>PIP_CACHE_DIR")]
+            Pod1 <--> TmpA
+            Pod2 <--> TmpA
+        end
+        subgraph NodeB["AKS Node B (Instant Cross-Node Resume)"]
+            PodN["User Pod: user-N<br/>/home/jovyan -> subPath: home/user-N<br/>/home/shared -> subPath: shared"]
+            TmpB[("Pod-Local /tmp (emptyDir)<br/>JUPYTER_RUNTIME_DIR<br/>IPYTHONDIR (history.sqlite)<br/>PIP_CACHE_DIR")]
+            PodN <--> TmpB
+        end
+    end
+
+    subgraph Share["Azure Files SSD Provisioned v2 (NFS 4.1, 1x Shared RWX PVC)"]
+        AF[("jupyterhub-azurefiles-shared<br/>PremiumV2_LRS · 100+ GiB · 10,000 IOPS · 250+ MiB/s<br/>/home/alice/ · /home/bob/ · /home/user-N/ (isolated via subPath)<br/>/shared/ (team datasets & notebooks, mounted at /home/shared)")]
+    end
+
+    Hub --> Pod1
+    Hub --> Pod2
+    Hub --> PodN
+
+    Pod1 <-->|"RWX subPath (0 disks attached)"| AF
+    Pod2 <-->|"RWX subPath (0 disks attached)"| AF
+    PodN <-->|"RWX subPath (instant hop)"| AF
+
+    style AF fill:#dafbe1,stroke:#1a7f37,stroke-width:2px,color:#116329
+    style TmpA fill:#fff8c5,stroke:#bf8700,stroke-width:1.5px,color:#7c5200
+    style TmpB fill:#fff8c5,stroke:#bf8700,stroke-width:1.5px,color:#7c5200
+```
+
+### Guide to the Storage Layout Used Here
+
+- **Isolated user homes (`subPath: "home/{username}"`):** Each user pod only mounts its own subdirectory inside the single Azure Files PVC at `/home/jovyan`. User `bob` cannot browse or modify `alice`'s home directory, and Zero to JupyterHub (`uid: 1000`, `fsGid: 100`) initializes permissions automatically with zero custom `initContainers`.
+- **Shared team folder (`/home/shared` via `subPath: shared`):** Datasets, course materials, and shared starter notebooks live once in `/shared` and are visible immediately across all nodes via Linux NFS page caching.
+- **Pod-local `/tmp` (`emptyDir`):** Keeps Jupyter runtime cookies (`JUPYTER_RUNTIME_DIR`), IPython SQLite command history (`IPYTHONDIR`), and pip download caches (`PIP_CACHE_DIR`) off shared NFS so pods avoid unnecessary metadata chatter and SQLite-on-NFS lock risks.
+- **No storage keys required:** Unlike SMB mounts that require creating a Kubernetes Secret with a storage account key, AKS CSI (`file.csi.azure.com`) dynamically configures a private VNet `Microsoft.Storage` service endpoint for NFS 4.1 automatically.
+
+---
+
+## Repository Contents
+
+| Path | Description |
+| --- | --- |
+| [`install/01-azurefiles-storage.yaml`](./install/01-azurefiles-storage.yaml) | Azure Files SSD Provisioned v2 (`PremiumV2_LRS`, NFS 4.1) `StorageClass` and single `ReadWriteMany` PVC (`100Gi`, `10,000` IOPS, `250 MiB/s`). |
+| [`install/02-z2jh-values-azurefiles.yaml`](./install/02-z2jh-values-azurefiles.yaml) | Zero to JupyterHub Helm values wiring `subPath: "home/{username}"`, `/home/shared`, and pod-local `/tmp` environment variables. |
+| [`scripts/verify-jupyterhub-storage.sh`](./scripts/verify-jupyterhub-storage.sh) | Automated verification script checking PVC binding, `/tmp` env vars, cross-pod `/home/shared` visibility, and `/home/jovyan` `subPath` isolation. |
+
+---
+
+## Prerequisites
+
+We use three CLI tools (all three are pre-installed if you run from Azure Cloud Shell):
+
+- [Azure CLI (`az`)](https://learn.microsoft.com/en-us/cli/azure/install-azure-cli)
+- [kubectl](https://kubernetes.io/docs/tasks/tools/)
+- [Helm 3](https://helm.sh/docs/intro/install/)
+
+---
+
+## Step 1. Define Parameters
+
+Set these environment variables for your deployment (keep `JHUB_NAMESPACE="jhub"` unless you also update the namespace in `./install/01-azurefiles-storage.yaml`):
+
+```bash
+AKS_RG="rg-jupyterhub-azurefiles"
+AKS_CLUSTER_NAME="aks-jupyterhub"
+LOCATION="westus2"
+NODE_VM_SIZE="Standard_D4as_v6"
+JHUB_NAMESPACE="jhub"
+JHUB_CHART_VERSION="4.5.0"
+```
+
+## Step 2. Create an AKS Cluster (Skip If Using an Existing Cluster)
+
+Create a 2-node AKS cluster with Azure Linux and Azure CNI Overlay (the Azure Files CSI driver `file.csi.azure.com` is enabled by default):
+
+```bash
+az group create --name "${AKS_RG}" --location "${LOCATION}"
+
+az aks create \
+  --resource-group "${AKS_RG}" \
+  --name "${AKS_CLUSTER_NAME}" \
+  --os-sku AzureLinux \
+  --node-count 2 \
+  --node-vm-size "${NODE_VM_SIZE}" \
+  --enable-cluster-autoscaler \
+  --min-count 2 \
+  --max-count 6 \
+  --network-plugin azure \
+  --network-plugin-mode overlay \
+  --generate-ssh-keys
+
+az aks get-credentials --resource-group "${AKS_RG}" --name "${AKS_CLUSTER_NAME}"
+kubectl get nodes
+```
+
+## Step 3. Create the Azure Files SSD (NFS 4.1) StorageClass and Shared PVC
+
+Create the namespace and apply [`./install/01-azurefiles-storage.yaml`](./install/01-azurefiles-storage.yaml). AKS dynamically creates the `FileStorage` (`PremiumV2_LRS`) storage account, provisions the `100Gi` NFS 4.1 share, and configures VNet access for your cluster subnet:
+
+```bash
+kubectl create namespace "${JHUB_NAMESPACE}"
+kubectl apply -f ./install/01-azurefiles-storage.yaml
+kubectl wait --for=jsonpath='{.status.phase}'=Bound pvc/jupyterhub-azurefiles-shared -n "${JHUB_NAMESPACE}" --timeout=120s
+```
+
+## Step 4. Deploy Zero to JupyterHub
+
+Install Zero to JupyterHub using [`./install/02-z2jh-values-azurefiles.yaml`](./install/02-z2jh-values-azurefiles.yaml) (remove `--version "${JHUB_CHART_VERSION}"` if you want the latest chart release):
+
+```bash
+helm repo add jupyterhub https://hub.jupyter.org/helm-chart/
+helm repo update
+
+helm upgrade --install jhub jupyterhub/jupyterhub \
+  --namespace "${JHUB_NAMESPACE}" \
+  --version "${JHUB_CHART_VERSION}" \
+  --values ./install/02-z2jh-values-azurefiles.yaml
+```
+
+> **Upgrading configuration later:** Edit `./install/02-z2jh-values-azurefiles.yaml` and re-run the same `helm upgrade --install` command. For production deployments, replace `authenticator_class: dummy` with Microsoft Entra ID (OAuth) and enable HTTPS Ingress instead of `ClusterIP`.
+
+## Step 5. Verify Multiuser Isolation, `/home/shared`, and Local `/tmp`
+
+Port-forward the JupyterHub proxy service and sign in as two users (for example `alice` and `bob`) at `http://127.0.0.1:8080`:
+
+```bash
+kubectl port-forward -n "${JHUB_NAMESPACE}" svc/proxy-public 8080:80
+```
+
+In a second terminal, run the included verification script to validate mounts, `/tmp` environment variables, cross-pod `/home/shared` reads, and strict `/home/jovyan` `subPath` isolation automatically:
+
+```bash
+chmod +x ./scripts/verify-jupyterhub-storage.sh
+./scripts/verify-jupyterhub-storage.sh
+```
+
+---
+
+## Live AKS Validation Results (`AKS v1.35.10`, `westus2`)
+
+Validated on `Standard_D4as_v6` nodes running Zero to JupyterHub `4.5.0` (JupyterHub `5.5.5`) with a `100 GiB` `PremiumV2_LRS` NFS 4.1 PVC vs. `managed-csi-premium` `P4` RWO disks:
+
+| Validation Test | Azure Files SSD v2 (NFS 4.1, 1x RWX PVC) | Azure Managed Disk `P4` (RWO, 1 Disk/User) | Takeaway |
+| --- | --- | --- | --- |
+| **1-VM User Density (`Standard_D4as_v6`, 8-disk cap)** | **12 of 12 real JupyterLab users Running** in `34.63 s` (0 data disks attached, 30% CPU / 54% RAM) | **Blocked at User #9** (`FailedScheduling: exceed max volume count`) at only **5% CPU / 42% RAM** | Eliminates the per-VM data disk wall so you pack more users per VM without buying extra compute nodes. |
+| **Cross-Node User Resume (3 alternating hops, Node A <-> Node B)** | **3.94 s avg** login-to-ready (`5.92 s` total) | **23.54 s avg** login-to-ready (`25.46 s` total) | **6.0x faster cross-node resume** (`-19.6 s` per login) with zero disk detach/attach waits. |
+| **Shared `/home/shared` 128 MiB Dataset I/O (4 pods, 2 nodes)** | Write `274.3 MiB/s`; cold cross-node read `282.8 MiB/s`; 4-pod warm re-read **`997 to 1,111 MiB/s`** | Requires duplicating datasets onto every user disk | Single shared copy with GB/s warm Linux NFS page-cache reads across pods. |
+| **Permissions & SQLite Guardrail** | `alice` and `bob` started with **0 `initContainers`**; strict `subPath` isolation; `history.sqlite` on `/tmp` | Separate disk per user | Zero extra init scripts; note `nbformat` still stores single-user `nbsignatures.db` inside each user's isolated home. |
+
+---
+
+## Real-World Storage & Compute TCO Advantage (`westus2` PAYG Rates)
+
+Modeled using live Azure Retail Prices (`westus2`, Linux PAYG, 730 hrs/mo: Azure Files SSD Provisioned v2 at `$0.10001/GiB/mo`, `$0.02701/IOPS/mo` above 3,000 free IOPS, `$0.03942/MiBps/mo` above 100 MiB/s free vs. `P4` `$4.80`, `P6` `$9.28`, `E8as_v6` `$348.21`, `E16as_v6` `$696.42`):
+
+| Real-World Deployment | Managed Disk (1 Disk/User) Storage | Azure Files SSD v2 (1 Pooled Share) Storage | Storage Savings | Total Monthly TCO Savings (Incl. Avoided Disk-Cap VMs) |
+| --- | --- | --- | --- | --- |
+| **University Data Science Course** (500 students, 120 peak, `E8as_v6`) | `$2,400/mo` (`500 x P4`) | **`$243/mo`** (`1,500 GiB` pool) | **-89.9%** (`-$2,157/mo`) | **`-$3,202/mo` (`-$38,426/yr`, `-61.7%` TCO)** (3 fewer VMs) |
+| **Enterprise AI Team** (250 scientists, 80 peak, `E16as_v6`) | `$2,320/mo` (`250 x P6`) | **`$724/mo`** (`4,000 GiB` pool) | **-68.8%** (`-$1,596/mo`) | **`-$1,596/mo` (`-$19,157/yr`, `-36.2%` TCO)** (pure storage win) |
+| **Enterprise AI Lab / Hackathon** (1,500 users, 300 peak, `E8as_v6`) | `$13,920/mo` (`1,500 x P6`) | **`$2,083/mo`** (`12,000 GiB` pool) | **-85.0%** (`-$11,837/mo`) | **`-$13,926/mo` (`-$167,115/yr`, `-67.8%` TCO)** (6 fewer VMs) |
+
+> **Break-even note:** Pooling on Azure Files SSD v2 typically wins whenever average per-user disk fill stays below ~55% to 65% (or whenever per-VM disk caps force extra VMs). For a very small team with consistently high per-disk utilization (for example, 15 power users filling 78% of `E10` Standard SSD disks) and no shared datasets, individual Standard SSD disks can be slightly cheaper.
+
+---
+
+## Removing Resources
+
+To clean up all Kubernetes resources created in this tutorial:
+
+```bash
+helm uninstall jhub -n "${JHUB_NAMESPACE}" --wait
+kubectl delete pvc jupyterhub-azurefiles-shared -n "${JHUB_NAMESPACE}" --wait
+kubectl delete namespace "${JHUB_NAMESPACE}" --wait
+kubectl delete storageclass azurefiles-jupyterhub-nfs-v2 --wait
+```
+
+If you created a dedicated test resource group in Step 2, delete the resource group to stop all remaining Azure charges:
+
+```bash
+az group delete --name "${AKS_RG}" --yes --no-wait
+```

@@ -1,0 +1,42 @@
+# Zero to JupyterHub on Kubernetes (z2jh) Helm values for AKS + Azure Files SSD v2 (NFS 4.1)
+# Pattern: Single RWX PVC with static per-user subPath isolation + shared /home/shared folder.
+# Eliminates Azure per-VM Managed Disk attachment limits and cross-node disk detach/attach waits.
+proxy:
+  service:
+    type: ClusterIP
+
+hub:
+  config:
+    JupyterHub:
+      authenticator_class: dummy
+
+singleuser:
+  uid: 1000
+  fsGid: 100
+  storage:
+    type: static
+    static:
+      pvcName: jupyterhub-azurefiles-shared
+      subPath: "home/{username}"
+    homeMountPath: /home/jovyan
+    extraVolumes:
+      1-jupyterhub-shared:
+        name: jupyterhub-shared
+        persistentVolumeClaim:
+          claimName: jupyterhub-azurefiles-shared
+      2-local-scratch:
+        name: local-scratch
+        emptyDir: {}
+    extraVolumeMounts:
+      1-jupyterhub-shared:
+        name: jupyterhub-shared
+        mountPath: /home/shared
+        subPath: shared
+      2-local-scratch:
+        name: local-scratch
+        mountPath: /tmp
+  extraEnv:
+    # Keep Jupyter's local SQLite history/runtime state on pod-local /tmp rather than NFS
+    JUPYTER_RUNTIME_DIR: /tmp/jupyter-runtime
+    IPYTHONDIR: /tmp/ipython
+    PIP_CACHE_DIR: /tmp/pip-cache
