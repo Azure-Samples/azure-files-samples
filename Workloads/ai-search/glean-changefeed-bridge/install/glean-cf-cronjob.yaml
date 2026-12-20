@@ -1,0 +1,76 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: glean-changefeed
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: glean-cf-sa
+  namespace: glean-changefeed
+  annotations:
+    azure.workload.identity/client-id: "${MANAGED_IDENTITY_CLIENT_ID}"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: glean-cf-catalog-pvc
+  namespace: glean-changefeed
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 8Gi
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: glean-changefeed-bridge
+  namespace: glean-changefeed
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        metadata:
+          labels:
+            azure.workload.identity/use: "true"
+        spec:
+          serviceAccountName: glean-cf-sa
+          restartPolicy: OnFailure
+          containers:
+            - name: bridge
+              image: "${BRIDGE_IMAGE}"
+              env:
+                - name: STORAGE_ACCOUNT
+                  value: "${STORAGE_ACCOUNT}"
+                - name: FILE_SHARE
+                  value: "${FILE_SHARE}"
+                - name: GLEAN_SERVER_URL
+                  value: "${GLEAN_SERVER_URL}"
+                - name: GLEAN_DATASOURCE
+                  value: "${GLEAN_DATASOURCE}"
+                - name: FETCH_WORKERS
+                  value: "16"
+                - name: GLEAN_INDEXING_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: glean-indexing-auth
+                      key: api-token
+              volumeMounts:
+                - name: catalog
+                  mountPath: /data
+              resources:
+                requests:
+                  cpu: "250m"
+                  memory: "256Mi"
+                limits:
+                  cpu: "1000m"
+                  memory: "1Gi"
+          volumes:
+            - name: catalog
+              persistentVolumeClaim:
+                claimName: glean-cf-catalog-pvc
