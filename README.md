@@ -12,5 +12,7 @@ This repository contains supporting code (PowerShell modules/scripts, ARM templa
 
 - A [change feed incremental copy sample](./ChangeFeedIncrementalCopy/README.md) that uses Azure Files change feed (preview) to copy only changed files between two file shares, and compares it with a full namespace scan.
 
+- [Speed up Elasticsearch indexing on Azure Files by 26x with Change Feed](./Workloads/ai-search/elastic-changefeed-aks/README.md) - Keyless AKS Workload Identity connector that eliminates full folder walks and cuts monthly storage and crawler costs by 60% to 81%.
+
 ### How to contribute
 We welcome issue submission and direct contributions. Please feel free to create pull requests or issues as needed.
