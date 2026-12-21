@@ -12,5 +12,7 @@ This repository contains supporting code (PowerShell modules/scripts, ARM templa
 
 - A [change feed incremental copy sample](./ChangeFeedIncrementalCopy/README.md) that uses Azure Files change feed (preview) to copy only changed files between two file shares, and compares it with a full namespace scan.
 
+- [Resume Axolotl fine-tuning on AKS](./Workloads/axolotl-aks-azure-files/README.md) by mirroring training checkpoints to Azure Files SSD and restoring them on another GPU node.
+
 ### How to contribute
 We welcome issue submission and direct contributions. Please feel free to create pull requests or issues as needed.
