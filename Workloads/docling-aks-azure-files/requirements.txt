@@ -1,0 +1,1 @@
+docling-slim[convert-core,format-html,format-markdown]==2.159.0
