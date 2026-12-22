@@ -19,25 +19,24 @@ Use one Bash session. Confirm the context. Both resource lookups must succeed an
 ```bash
 ctx=$(kubectl config current-context)
 echo "$ctx"
-k=(kubectl --context "$ctx")
 ns=docling-lab13
-"${k[@]}" get namespace "$ns" --ignore-not-found
-"${k[@]}" get storageclass docling-lab13-smb --ignore-not-found
+kubectl --context "$ctx" get namespace "$ns" --ignore-not-found
+kubectl --context "$ctx" get storageclass docling-lab13-smb --ignore-not-found
 ```
 
 Create [the workers](manifests/workers.yaml) only after both claims bind. Record the volume handles to verify cleanup later.
 
 ```bash
-"${k[@]}" create -f manifests/storage.yaml
-"${k[@]}" -n "$ns" wait --for=jsonpath='{.status.phase}'=Bound pvc/source pvc/derived --timeout=5m
+kubectl --context "$ctx" create -f manifests/storage.yaml
+kubectl --context "$ctx" -n "$ns" wait --for=jsonpath='{.status.phase}'=Bound pvc/source pvc/derived --timeout=5m
 for claim in source derived; do
-  pv=$("${k[@]}" -n "$ns" get pvc "$claim" -o jsonpath='{.spec.volumeName}')
-  "${k[@]}" get pv "$pv" -o custom-columns=NAME:.metadata.name,HANDLE:.spec.csi.volumeHandle
+  pv=$(kubectl --context "$ctx" -n "$ns" get pvc "$claim" -o jsonpath='{.spec.volumeName}')
+  kubectl --context "$ctx" get pv "$pv" -o custom-columns=NAME:.metadata.name,HANDLE:.spec.csi.volumeHandle
 done
-"${k[@]}" -n "$ns" create configmap docling-recipe --from-file=requirements.txt
-"${k[@]}" create -f manifests/workers.yaml
-"${k[@]}" -n "$ns" rollout status statefulset/converter --timeout=10m
-"${k[@]}" -n "$ns" wait --for=condition=Ready pod/fixtures --timeout=2m
+kubectl --context "$ctx" -n "$ns" create configmap docling-recipe --from-file=requirements.txt
+kubectl --context "$ctx" create -f manifests/workers.yaml
+kubectl --context "$ctx" -n "$ns" rollout status statefulset/converter --timeout=10m
+kubectl --context "$ctx" -n "$ns" wait --for=condition=Ready pod/fixtures --timeout=2m
 python3 benchmarks/smoke.py --context "$ctx" --output results.json
 ```
 
@@ -58,10 +57,10 @@ If a worker stays pending, check node availability and `kubectl describe pod` ev
 After a successful run, remove only this sample's resources. For a partial deployment, run only the commands for resources you created. Wait for pods to release their mounts before removing claims.
 
 ```bash
-"${k[@]}" delete -f manifests/workers.yaml --cascade=foreground
-"${k[@]}" -n "$ns" delete pvc source derived
-"${k[@]}" delete storageclass docling-lab13-smb
-"${k[@]}" delete namespace "$ns"
+kubectl --context "$ctx" delete -f manifests/workers.yaml --cascade=foreground
+kubectl --context "$ctx" -n "$ns" delete pvc source derived
+kubectl --context "$ctx" delete storageclass docling-lab13-smb
+kubectl --context "$ctx" delete namespace "$ns"
 ```
 
 Verify both recorded PVs disappear with `kubectl get pv` and confirm both shares are gone in the Azure portal. Investigate any remaining resources before leaving the lab. Don't delete the shared storage account or cluster.
