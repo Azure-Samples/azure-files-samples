@@ -1,0 +1,91 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fixtures
+  namespace: docling-lab13
+spec:
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  activeDeadlineSeconds: 3600
+  securityContext: {runAsUser: 1000, runAsGroup: 1000, runAsNonRoot: true}
+  containers:
+    - name: fixtures
+      image: python:3.12-slim
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: {drop: [ALL]}
+      command: [sleep, "3500"]
+      resources:
+        requests: {cpu: 50m, memory: 64Mi}
+        limits: {cpu: 500m, memory: 256Mi}
+      volumeMounts:
+        - {name: source, mountPath: /source}
+        - {name: derived, mountPath: /derived, readOnly: true}
+  volumes:
+    - name: source
+      persistentVolumeClaim: {claimName: source}
+    - name: derived
+      persistentVolumeClaim: {claimName: derived, readOnly: true}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: converter
+  namespace: docling-lab13
+spec:
+  serviceName: converter
+  replicas: 2
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels: {app: docling-lab13}
+  template:
+    metadata:
+      labels: {app: docling-lab13}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsUser: 1000, runAsGroup: 1000, runAsNonRoot: true}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels: {app: docling-lab13}
+      containers:
+        - name: converter
+          image: python:3.12-slim
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          env:
+            - {name: HOME, value: /tmp}
+            - {name: OPENBLAS_NUM_THREADS, value: "1"}
+          command: [sh, -ec]
+          args:
+            - |
+              python -m pip install --user --no-cache-dir --disable-pip-version-check -r /recipe/requirements.txt
+              python -c 'from docling.document_converter import DocumentConverter'
+              touch /tmp/ready
+              exec sleep infinity
+          readinessProbe:
+            exec:
+              command: [test, -f, /tmp/ready]
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 500m, memory: 1Gi}
+            limits: {cpu: "1", memory: 2Gi}
+          volumeMounts:
+            - {name: scratch, mountPath: /tmp}
+            - {name: source, mountPath: /source, readOnly: true}
+            - {name: derived, mountPath: /derived}
+            - {name: recipe, mountPath: /recipe, readOnly: true}
+      volumes:
+        - name: scratch
+          emptyDir: {sizeLimit: 2Gi}
+        - name: source
+          persistentVolumeClaim: {claimName: source, readOnly: true}
+        - name: derived
+          persistentVolumeClaim: {claimName: derived}
+        - name: recipe
+          configMap: {name: docling-recipe}
