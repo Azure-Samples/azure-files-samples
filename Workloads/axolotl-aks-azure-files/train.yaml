@@ -1,0 +1,35 @@
+base_model: /local/qwen
+datasets:
+  - path: /local/examples.jsonl
+    type: alpaca
+dataset_prepared_path: /local/prepared
+dataset_num_proc: 1
+val_set_size: 0
+sequence_len: 512
+sample_packing: false
+pad_to_sequence_len: true
+adapter: lora
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.0
+lora_target_linear: true
+gradient_accumulation_steps: 1
+micro_batch_size: 4
+num_epochs: 1
+optimizer: adamw_torch
+lr_scheduler: constant
+learning_rate: 0.0002
+bf16: true
+seed: 42
+logging_steps: 1
+output_dir: /local/output
+save_steps: 10
+save_total_limit: 4
+save_only_model: false
+auto_resume_from_checkpoints: true
+checkpoint_mirror:
+  dir: /share/demo
+  delete: keep
+  max_pending: 2
+  copy_threads: 4
+  resume: true
