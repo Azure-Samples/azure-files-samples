@@ -2836,80 +2836,244 @@ function Get-AzStorageAccountADObject {
     }
 }
 
-function Get-CmdKeyTarget {
+function ConvertFrom-CmdKeyListOutput {
+    <#
+    .SYNOPSIS
+    Parses the raw text output of 'cmdkey.exe /list' into structured credential objects.
+
+    .DESCRIPTION
+    Parses credential entries from 'cmdkey.exe /list' output using positional indented key-value
+    lines so that it works reliably regardless of Windows OS display language (e.g., localized
+    Target/Type/User labels) and handles entries where the User field is omitted or persistence
+    notes are present.
+
+    .OUTPUTS
+    PSCustomObject[] with properties Target, Type, and User.
+    #>
+
     [CmdletBinding()]
-    param(
-        [Parameter(Mandatory=$True, Position=0, HelpMessage="CmdKey target name to search, e.g., account.file.core.windows.net")]
-        [string]$TargetName
+    param (
+        [Parameter(Mandatory=$False, Position=0)]
+        [AllowNull()]
+        [AllowEmptyCollection()]
+        [string[]]$CmdKeyOutput
     )
 
-    begin {
-        Assert-IsWindows
+    process {
+        $entries = @()
+        if ($null -eq $CmdKeyOutput -or $CmdKeyOutput.Count -eq 0) {
+            return $entries
+        }
+
+        $currentFields = @()
+
+        foreach ($rawLine in $CmdKeyOutput) {
+            $splitLines = if ($null -eq $rawLine) { @("") } else { $rawLine -split '\r?\n' }
+            foreach ($line in $splitLines) {
+                if ([string]::IsNullOrWhiteSpace($line)) {
+                    if ($currentFields.Count -ge 1) {
+                        $entries += [PSCustomObject]@{
+                            Target = $currentFields[0]
+                            Type   = if ($currentFields.Count -ge 2) { $currentFields[1] } else { $null }
+                            User   = if ($currentFields.Count -ge 3) { $currentFields[2] } else { $null }
+                        }
+                        $currentFields = @()
+                    }
+                    continue
+                }
+
+                # Credential property lines from 'cmdkey.exe /list' are indented and formatted as
+                # '<Label>: <Value>' (Target, Type, and optionally User). Non-indented lines (such as
+                # headers or '* NONE *') and indented lines without a colon (such as persistence notes)
+                # are ignored.
+                if ($line -match '^\s+[^:\uFF1A]+[:\uFF1A]\s*(.+)$') {
+                    $currentFields += $matches[1].Trim()
+                }
+                elseif ($line -notmatch '^\s') {
+                    if ($currentFields.Count -ge 1) {
+                        $entries += [PSCustomObject]@{
+                            Target = $currentFields[0]
+                            Type   = if ($currentFields.Count -ge 2) { $currentFields[1] } else { $null }
+                            User   = if ($currentFields.Count -ge 3) { $currentFields[2] } else { $null }
+                        }
+                        $currentFields = @()
+                    }
+                }
+            }
+        }
+
+        if ($currentFields.Count -ge 1) {
+            $entries += [PSCustomObject]@{
+                Target = $currentFields[0]
+                Type   = if ($currentFields.Count -ge 2) { $currentFields[1] } else { $null }
+                User   = if ($currentFields.Count -ge 3) { $currentFields[2] } else { $null }
+            }
+        }
+
+        return $entries
     }
+}
 
-    Process {
-        Write-Verbose "Looking for cached credential for $TargetName"
+function Get-ConflictingCmdKeyTargets {
+    <#
+    .SYNOPSIS
+    Gets stored Windows Credential Manager (cmdkey) entries that conflict with Kerberos authentication for a storage account.
 
-        $output = cmdkey.exe /list
+    .DESCRIPTION
+    Inspects credentials returned by 'cmdkey.exe /list' and identifies Windows Domain credentials
+    whose target matches the storage account's file endpoint, its Private Link file endpoint, or
+    a wildcard domain pattern covering those endpoints (for example '*.file.core.windows.net' or '*').
+    Such cached credentials take priority over Kerberos ticket retrieval on Windows and can cause
+    SMB mount failures (for example System error 86), klist error 0x80090303, or redirect Kerberos
+    requests to on-premises Active Directory instead of Microsoft Entra ID.
 
-        $target = New-Object PSObject
+    .OUTPUTS
+    PSCustomObject[] of matching credential entries with Target, TargetName, Type, User, and IsWildcard properties.
 
-        $targetFound = $false
-        $typeFound = $false
-        $userFound = $false
+    .EXAMPLE
+    PS> Get-ConflictingCmdKeyTargets -StorageAccountName "mystorageaccount" -FileEndpoint "mystorageaccount.file.core.windows.net"
+    #>
 
-        foreach ($line in $output)
-        {
-            Write-Verbose $line
-            $line = $line.Trim()
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory=$True, Position=0, HelpMessage="Storage account name")]
+        [string]$StorageAccountName,
 
-            #
-            # Target: Domain:target=account.file.core.windows.net
-            # Type: Domain Password
-            # User: Azure\account
-            #
+        [Parameter(Mandatory=$True, Position=1, HelpMessage="Storage account file endpoint FQDN, e.g., account.file.core.windows.net")]
+        [string]$FileEndpoint,
 
-            if ($line.StartsWith("Target:") -and $line.EndsWith("target=$TargetName"))
-            {
-                Write-Verbose "Found target $line"
-                $propName = "Target"
-                $propValue = $line.Substring($propName.Length + 1).Trim()
+        [Parameter(Mandatory=$False, HelpMessage="Optional raw output from 'cmdkey.exe /list'")]
+        [AllowNull()]
+        [AllowEmptyCollection()]
+        [string[]]$CmdKeyOutput
+    )
 
-                Add-Member -InputObject $target -MemberType NoteProperty -Name $propName -Value $propValue -ErrorAction Stop
-                $targetFound = $True
-            }
-            elseif ($targetFound -and $line.StartsWith("Type:"))
-            {
-                Write-Verbose "Found type $line"
-                $propName = "Type"
-                $propValue = $line.Substring($propName.Length + 1).Trim()
-                Add-Member -InputObject $target -MemberType NoteProperty -Name $propName -Value $propValue -ErrorAction Stop
-                $typeFound = $True
-            }
-            elseif ($targetFound -and $typeFound -and $line.StartsWith("User:"))
-            {
-                Write-Verbose "Found user $line"
-                $propName = "User"
-                $propValue = $line.Substring($propName.Length + 1).Trim()
-                Add-Member -InputObject $target -MemberType NoteProperty -Name $propName -Value $propValue -ErrorAction Stop
-                $userFound = $True
-                break
+    process {
+        if (-not $PSBoundParameters.ContainsKey('CmdKeyOutput')) {
+            Assert-IsWindows
+            Write-Verbose "Running command 'cmdkey.exe /list'"
+            $CmdKeyOutput = & cmdkey.exe /list
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed to list stored credentials using 'cmdkey.exe /list' (exit code $LASTEXITCODE)."
             }
         }
 
-        if (-not $userFound)
-        {
-            $target = $null
-        }
-        else
-        {
-            Write-Verbose "Found target object"
-            Write-Verbose "Target: $($target.Target)"
-            Write-Verbose "Type: $($target.Type)"
-            Write-Verbose "User: $($target.User)"
+        $entries = @(ConvertFrom-CmdKeyListOutput -CmdKeyOutput $CmdKeyOutput)
+
+        # Build the list of storage account file endpoints to check:
+        # primary file endpoint (e.g., <account>.file.core.windows.net or sovereign cloud equivalent)
+        # and its Private Link endpoint (e.g., <account>.privatelink.file.core.windows.net).
+        $normalizedEndpoint = $FileEndpoint.Trim().TrimEnd('.')
+        $endpointsToCheck = @($normalizedEndpoint)
+        $accountPrefix = "$StorageAccountName."
+        if ($normalizedEndpoint.StartsWith($accountPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+            $endpointSuffix = $normalizedEndpoint.Substring($accountPrefix.Length)
+            if (-not $endpointSuffix.StartsWith("privatelink.", [StringComparison]::OrdinalIgnoreCase)) {
+                $endpointsToCheck += "$StorageAccountName.privatelink.$endpointSuffix"
+            }
         }
 
-        return $target
+        $conflictingTargets = @()
+
+        foreach ($entry in $entries) {
+            if ([string]::IsNullOrWhiteSpace($entry.Target)) {
+                continue
+            }
+
+            # Windows SMB / Kerberos (CredReadDomainCredentials) uses target-based Domain credentials,
+            # displayed by 'cmdkey /list' with the 'Domain:target=<target>' prefix.
+            if ($entry.Target -notmatch '^Domain:target=(.+)$') {
+                continue
+            }
+
+            $rawTargetName = $matches[1].Trim()
+            if ([string]::IsNullOrEmpty($rawTargetName)) {
+                continue
+            }
+
+            # Normalize optional CIFS SPN prefix ('cifs/<host>') or UNC prefix ('\\<host>'),
+            # while ignoring non-SMB service prefixes such as 'TERMSRV/<host>'.
+            $normalizedTarget = $rawTargetName
+            if ($normalizedTarget.Contains('/')) {
+                if ($normalizedTarget.StartsWith('cifs/', [StringComparison]::OrdinalIgnoreCase)) {
+                    $normalizedTarget = $normalizedTarget.Substring(5)
+                }
+                else {
+                    continue
+                }
+            }
+
+            if ($normalizedTarget.StartsWith('\\')) {
+                $normalizedTarget = $normalizedTarget.TrimStart('\')
+            }
+
+            # Track whether the target included a trailing share path ('<host>\<share>').
+            $hasBackslash = $normalizedTarget.Contains('\')
+            if ($hasBackslash) {
+                $normalizedTarget = $normalizedTarget.Split('\')[0]
+            }
+
+            # If a port is specified, only match SMB port 445 (avoid false positives on e.g. '*.windows.net:1433').
+            if ($normalizedTarget -match '^([^:]+):(\d+)$') {
+                if ($matches[2] -ne '445') {
+                    continue
+                }
+                $normalizedTarget = $matches[1]
+            }
+            elseif ($normalizedTarget.Contains(':')) {
+                continue
+            }
+
+            $hostPart = $normalizedTarget.Trim()
+            if ($hostPart -match '[a-zA-Z0-9]\.$') {
+                $hostPart = $hostPart.Substring(0, $hostPart.Length - 1)
+            }
+
+            if ([string]::IsNullOrEmpty($hostPart)) {
+                continue
+            }
+
+            $isMatch = $false
+            $isWildcard = $false
+            foreach ($endpoint in $endpointsToCheck) {
+                if ($hostPart -ieq $endpoint) {
+                    $isMatch = $true
+                    break
+                }
+
+                # Wildcard server credentials ('*' and '*.<suffix>') only apply to host targets
+                # without a share/domain backslash separator.
+                if (-not $hasBackslash) {
+                    if ($hostPart -eq '*') {
+                        $isMatch = $true
+                        $isWildcard = $true
+                        break
+                    }
+
+                    if ($hostPart.StartsWith('*.') -and $hostPart.Length -gt 2) {
+                        $wildcardSuffix = $hostPart.Substring(1)
+                        if ($endpoint.EndsWith($wildcardSuffix, [StringComparison]::OrdinalIgnoreCase)) {
+                            $isMatch = $true
+                            $isWildcard = $true
+                            break
+                        }
+                    }
+                }
+            }
+
+            if ($isMatch) {
+                Write-Verbose "Detected conflicting stored credential: Target='$($entry.Target)', Type='$($entry.Type)', User='$($entry.User)', IsWildcard=$isWildcard"
+                $conflictingTargets += [PSCustomObject]@{
+                    Target     = $entry.Target
+                    TargetName = $rawTargetName
+                    Type       = $entry.Type
+                    User       = $entry.User
+                    IsWildcard = $isWildcard
+                }
+            }
+        }
+
+        return $conflictingTargets
     }
 }
 
@@ -3003,9 +3167,9 @@ function Get-AzStorageKerberosTicketStatus {
 
                 $targetName = $spnValue.Split('/')[1]
 
-                $target = Get-CmdKeyTarget -TargetName $targetName
+                $conflictingTargets = @(Get-ConflictingCmdKeyTargets -StorageAccountName $StorageAccountName -FileEndpoint $targetName)
 
-                if ($null -eq $target)
+                if ($conflictingTargets.Count -eq 0)
                 {
                     $message = "Unable to find the cached credential for '$targetName'." `
                         + " Original klist error 0x80090303 is unexpected."
@@ -3013,17 +3177,39 @@ function Get-AzStorageKerberosTicketStatus {
                 }
                 else
                 {
-                    Write-Verbose "Executing 'cmdkey.exe /delete:$($target.Target)'"
+                    $exactTargets = @($conflictingTargets | Where-Object { -not $_.IsWildcard })
+                    $wildcardTargets = @($conflictingTargets | Where-Object { $_.IsWildcard })
 
-                    cmdkey.exe /delete:$($target.Target)
-
-                    $target = Get-CmdKeyTarget -TargetName $targetName
-
-                    if ($null -ne $target)
+                    if ($wildcardTargets.Count -gt 0 -and $exactTargets.Count -eq 0)
                     {
-                        $message = "Unable to delete the cached credential for $($target.Target)." `
-                            + " Please manually delete it and retry this cmdlet."
+                        $deleteCommands = ($wildcardTargets | ForEach-Object { "cmdkey /delete:`"$($_.Target)`"" }) -join '; '
+                        $message = "Found wildcard cached credential(s) matching '$targetName' that will not be deleted automatically because they may affect other services." `
+                            + " Please review and remove them manually if appropriate ($deleteCommands) and retry this cmdlet."
                         Write-Error -Message $message -ErrorAction Stop
+                    }
+
+                    foreach ($target in $exactTargets)
+                    {
+                        Write-Verbose "Executing 'cmdkey.exe /delete:`"$($target.Target)`"'"
+                        $deleteOutput = & cmdkey.exe /delete:"$($target.Target)"
+                        $deleteOutput | ForEach-Object { Write-Verbose $_ }
+                    }
+
+                    $remainingTargets = @(Get-ConflictingCmdKeyTargets -StorageAccountName $StorageAccountName -FileEndpoint $targetName)
+                    $remainingExact = @($remainingTargets | Where-Object { -not $_.IsWildcard })
+
+                    if ($remainingExact.Count -gt 0)
+                    {
+                        $remainingList = ($remainingExact | ForEach-Object { $_.Target }) -join ', '
+                        $message = "Unable to delete the cached credential(s) for $remainingList." `
+                            + " Please manually delete them and retry this cmdlet."
+                        Write-Error -Message $message -ErrorAction Stop
+                    }
+
+                    if ($wildcardTargets.Count -gt 0)
+                    {
+                        $wildcardList = ($wildcardTargets | ForEach-Object { $_.Target }) -join ', '
+                        Write-Warning "Wildcard cached credential(s) matching '$targetName' remain in Windows Credential Manager ($wildcardList) and were not deleted automatically because they may affect other services."
                     }
 
                     Write-Verbose -Message "Retrying Get-AzStorageKerberosTicketStatus with storageAccountName $StorageAccountName and resourceGroupName $ResourceGroupName"
@@ -3822,6 +4008,7 @@ function Debug-AzStorageAccountEntraKerbAuth {
             "CheckEntraJoinType" = [CheckResult]::new("CheckEntraJoinType")
             "CheckClientSupportedEncryptionTypes" = [CheckResult]::new("CheckClientSupportedEncryptionTypes");
             "CheckServerSupportedEncryptionTypes" = [CheckResult]::new("CheckServerSupportedEncryptionTypes");
+            "CheckCmdKey" = [CheckResult]::new("CheckCmdKey");
         }
         #
         # Port 445 check
@@ -4286,6 +4473,44 @@ function Debug-AzStorageAccountEntraKerbAuth {
             } catch {
                 $checks["CheckServerSupportedEncryptionTypes"].Result = "Failed"
                 $checks["CheckServerSupportedEncryptionTypes"].Issue = $_
+                Write-TestingFailed -Message $_
+            }
+        }
+
+        #
+        # Check Stored Credentials (Windows Credential Manager / cmdkey)
+        #
+
+        if (!$filterIsPresent -or $Filter -match "CheckCmdKey")
+        {
+            try {
+                $checksExecuted += 1;
+                Write-Host "Checking Stored Credentials (Windows Credential Manager / cmdkey)"
+
+                $conflictingCredentials = @(Get-ConflictingCmdKeyTargets -StorageAccountName $StorageAccountName -FileEndpoint $fileEndpoint)
+
+                if ($conflictingCredentials.Count -eq 0) {
+                    $checks["CheckCmdKey"].Result = "Passed"
+                    Write-TestingPassed
+                }
+                else {
+                    foreach ($cred in $conflictingCredentials) {
+                        $userDetail = if (-not [string]::IsNullOrEmpty($cred.User)) { " (User: $($cred.User))" } else { "" }
+                        Write-Host "`tStored credential detected for target '$($PSStyle.Foreground.BrightCyan)$($cred.Target)$($PSStyle.Reset)'${userDetail}."
+                        Write-Host "`tTo remove it, run: $($PSStyle.Foreground.BrightBlue)cmdkey /delete:`"$($cred.Target)`"$($PSStyle.Reset)"
+                    }
+
+                    $message = "Stored Windows Credential Manager entries matching '$fileEndpoint' can prevent Windows from requesting Microsoft Entra Kerberos tickets (for example causing System error 86 or redirecting authentication to on-premises AD)." `
+                        + " Remove the credential(s) listed above using the cmdkey command(s) shown or via Windows Credential Manager (Windows Credentials), then try mounting again."
+
+                    $targetList = ($conflictingCredentials | ForEach-Object { $_.Target }) -join ', '
+                    $checks["CheckCmdKey"].Result = "Failed"
+                    $checks["CheckCmdKey"].Issue = "Conflicting stored credential(s) found in Windows Credential Manager: $targetList."
+                    Write-TestingFailed -Message $message
+                }
+            } catch {
+                $checks["CheckCmdKey"].Result = "Failed"
+                $checks["CheckCmdKey"].Issue = $_
                 Write-TestingFailed -Message $_
             }
         }
