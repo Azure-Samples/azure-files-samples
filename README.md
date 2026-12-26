@@ -12,5 +12,7 @@ This repository contains supporting code (PowerShell modules/scripts, ARM templa
 
 - A [change feed incremental copy sample](./ChangeFeedIncrementalCopy/README.md) that uses Azure Files change feed (preview) to copy only changed files between two file shares, and compares it with a full namespace scan.
 
+- [Check a verl checkpoint on Azure Files before restarting training on AKS](./Workloads/verl-aks-checkpoint-preflight/README.md).
+
 ### How to contribute
 We welcome issue submission and direct contributions. Please feel free to create pull requests or issues as needed.
