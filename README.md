@@ -12,5 +12,7 @@ This repository contains supporting code (PowerShell modules/scripts, ARM templa
 
 - A [change feed incremental copy sample](./ChangeFeedIncrementalCopy/README.md) that uses Azure Files change feed (preview) to copy only changed files between two file shares, and compares it with a full namespace scan.
 
+- [Process images with Daft on AKS](./Workloads/daft-aks-images/README.md). Compare two workers reading a shared Azure Files NFS directory with a single-worker reference.
+
 ### How to contribute
 We welcome issue submission and direct contributions. Please feel free to create pull requests or issues as needed.
